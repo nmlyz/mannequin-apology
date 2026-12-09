@@ -1,89 +1,63 @@
 #!/usr/bin/env python3
-"""Publish the single line this program exists to deliver."""
-
-from __future__ import annotations
+"""Write the mannequin apology line to the entry file."""
 
 import os
 import sys
 import tempfile
 from pathlib import Path
 
-SENTENCE = (
+LINE = (
     "I once apologized to a mannequin I bumped into, then felt snubbed "
     "when it didn't say \"no worries.\""
 )
-OUTPUT_NAME = "entry.txt"
-FALLBACK_DIR = "/output"
-ENV_DIR = "MAKEFUN_OUTPUT_DIR"
-MIN_CHARS = 1
-MAX_CHARS = 250
-FILE_MODE = 0o644
 
 
-def gate_payload(text: str) -> bytes:
-    """Return the exact payload bytes, or raise if the line breaks the gate."""
-    if not MIN_CHARS <= len(text) <= MAX_CHARS:
-        raise ValueError(f"line length {len(text)} outside {MIN_CHARS}-{MAX_CHARS}")
-    if not text.strip():
-        raise ValueError("line must contain visible characters")
-    if "\n" in text or "\r" in text:
-        raise ValueError("line must stay on one physical line")
-    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in text):
-        raise ValueError("line must not carry control characters")
-    return (text + "\n").encode("utf-8")
+def encoded_line() -> bytes:
+    # The entry is a single visible line within the allowed length.
+    if not 1 <= len(LINE) <= 250:
+        raise ValueError("entry length is outside 1-250 characters")
+    if not LINE.strip():
+        raise ValueError("entry must not be only whitespace")
+    if "\n" in LINE or "\r" in LINE:
+        raise ValueError("entry must fit on one line")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in LINE):
+        raise ValueError("entry must not contain control characters")
+    return (LINE + "\n").encode("utf-8")
 
 
-def target_path() -> Path:
-    chosen = os.environ.get(ENV_DIR) or FALLBACK_DIR
-    return Path(chosen).expanduser() / OUTPUT_NAME
+def destination() -> Path:
+    root = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    return Path(root).expanduser() / "entry.txt"
 
 
-def sync_folder(folder: Path) -> None:
-    """Flush the directory entry so the rename itself survives a crash."""
-    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
-    descriptor = os.open(folder, flags)
+def publish(path: Path, data: bytes) -> None:
+    """Replace the entry atomically so no reader sees a partial file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, staging = tempfile.mkstemp(dir=path.parent, prefix=".entry-", suffix=".tmp")
     try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def publish(destination: Path, payload: bytes) -> None:
-    """Write via a sibling temp file so readers never see a partial entry."""
-    folder = destination.parent
-    folder.mkdir(parents=True, exist_ok=True)
-    handle, staging = tempfile.mkstemp(dir=folder, prefix=".entry-", suffix=".tmp")
-    try:
-        with os.fdopen(handle, "wb") as stream:
-            stream.write(payload)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.chmod(staging, FILE_MODE)
-        os.replace(staging, destination)
-        sync_folder(folder)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(staging, 0o644)
+        os.replace(staging, path)
     except BaseException:
         Path(staging).unlink(missing_ok=True)
         raise
 
 
-def confirm(destination: Path, payload: bytes) -> None:
-    """Read the published file back and demand byte-for-byte equality."""
-    observed = destination.read_bytes()
-    mode = destination.stat().st_mode & 0o777
-    if mode != FILE_MODE:
-        raise OSError(f"published mode {mode:04o}, expected {FILE_MODE:04o}")
-    if observed != payload:
-        raise OSError(
-            f"read-back mismatch: {len(observed)} bytes on disk, "
-            f"{len(payload)} bytes intended"
-        )
+def verify(path: Path, data: bytes) -> None:
+    if path.read_bytes() != data:
+        raise OSError("written entry does not match the intended bytes")
+    if path.stat().st_mode & 0o777 != 0o644:
+        raise OSError("written entry does not have mode 0644")
 
 
 def main() -> int:
-    payload = gate_payload(SENTENCE)
-    destination = target_path()
-    publish(destination, payload)
-    confirm(destination, payload)
+    data = encoded_line()
+    path = destination()
+    publish(path, data)
+    verify(path, data)
     return 0
 
 
